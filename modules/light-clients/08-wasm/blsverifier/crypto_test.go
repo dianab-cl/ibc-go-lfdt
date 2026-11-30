@@ -5,9 +5,11 @@ package blsverifier_test
 import (
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	blst "github.com/supranational/blst/bindings/go"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 
@@ -86,6 +88,35 @@ func TestAggregatePublicKeys(t *testing.T) {
 	}
 }
 
+func TestPublicKeyCache(t *testing.T) {
+	blsverifier.PurgePublicKeyCache()
+	t.Cleanup(blsverifier.PurgePublicKeyCache)
+
+	// Keys that fail validation are not cached, including after a valid key in the same batch.
+	invalidKeys := [][]byte{publicKeys[0][:47], make([]byte, 48), infinityPoint(48), g1NotInSubgroup}
+	for _, key := range invalidKeys {
+		_, err := blsverifier.AggregatePublicKeys([][]byte{publicKeys[0], key})
+		require.Error(t, err)
+		require.Equal(t, 1, blsverifier.PublicKeyCacheLen())
+	}
+
+	// Cached keys produce the same results as freshly validated ones.
+	for range 2 {
+		pk, err := blsverifier.AggregatePublicKeys(publicKeys)
+		require.NoError(t, err)
+		require.Equal(t, aggregatedPublicKey, pk)
+		require.Equal(t, len(publicKeys), blsverifier.PublicKeyCacheLen())
+
+		valid, err := blsverifier.VerifySignature(aggregatedSignature, message, publicKeys)
+		require.NoError(t, err)
+		require.True(t, valid)
+	}
+
+	// A cached key is still rejected when it is not the full input.
+	_, err := blsverifier.AggregatePublicKeys([][]byte{publicKeys[0][:47]})
+	require.ErrorContains(t, err, "public key must be 48 bytes")
+}
+
 func TestVerifySignature(t *testing.T) {
 	testCases := []struct {
 		name        string
@@ -143,4 +174,45 @@ func TestCustomQuerier(t *testing.T) {
 	res, err = querier(sdk.Context{}, request)
 	require.NoError(t, err)
 	require.Equal(t, []byte("true"), res)
+}
+
+// generatePublicKeys returns n distinct, valid compressed public keys.
+func generatePublicKeys(tb testing.TB, n int) [][]byte {
+	tb.Helper()
+	keys := make([][]byte, n)
+	for i := range keys {
+		ikm := make([]byte, 32)
+		ikm[0], ikm[1] = byte(i), byte(i>>8)
+		sk := blst.KeyGen(ikm)
+		require.NotNil(tb, sk)
+		keys[i] = new(blst.P1Affine).From(sk).Compress()
+	}
+	return keys
+}
+
+// BenchmarkAggregatePublicKeys measures aggregation when the same keys recur across
+// queries, as they do across successive light-client updates, against a cold cache.
+func BenchmarkAggregatePublicKeys(b *testing.B) {
+	keys := generatePublicKeys(b, 100)
+	b.Cleanup(blsverifier.PurgePublicKeyCache)
+
+	b.Run(fmt.Sprintf("repeated %d keys", len(keys)), func(b *testing.B) {
+		blsverifier.PurgePublicKeyCache()
+		for b.Loop() {
+			if _, err := blsverifier.AggregatePublicKeys(keys); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run(fmt.Sprintf("uncached %d keys", len(keys)), func(b *testing.B) {
+		for range b.N {
+			b.StopTimer()
+			blsverifier.PurgePublicKeyCache()
+			b.StartTimer()
+			if _, err := blsverifier.AggregatePublicKeys(keys); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

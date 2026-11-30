@@ -6,11 +6,30 @@ import (
 	"errors"
 	"fmt"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	blst "github.com/supranational/blst/bindings/go"
 )
 
+// maxCachedPublicKeys bounds publicKeyCache. It holds many sync committees of 512 keys
+// in a few megabytes of memory.
+const maxCachedPublicKeys = 1 << 16
+
 // dst is the Ethereum consensus proof-of-possession ciphersuite domain separation tag.
 var dst = []byte("BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_")
+
+// publicKeyCache maps compressed public keys to their decompressed points. It only holds
+// keys that passed validation, so a hit skips decompression and the subgroup check.
+// Successive light-client updates commonly reuse the same keys. The cache is safe for
+// concurrent use and only affects performance, not results.
+var publicKeyCache = mustNewPublicKeyCache()
+
+func mustNewPublicKeyCache() *lru.Cache[[blst.BLST_P1_COMPRESS_BYTES]byte, blst.P1Affine] {
+	cache, err := lru.New[[blst.BLST_P1_COMPRESS_BYTES]byte, blst.P1Affine](maxCachedPublicKeys)
+	if err != nil {
+		panic(err)
+	}
+	return cache
+}
 
 // aggregatePublicKeys validates the compressed public keys and returns their compressed aggregate.
 func aggregatePublicKeys(publicKeys [][]byte) ([]byte, error) {
@@ -51,20 +70,37 @@ func aggregatePublicKeyPoint(publicKeys [][]byte) (*blst.P1Affine, error) {
 
 	agg := new(blst.P1Aggregate)
 	for _, bz := range publicKeys {
-		if len(bz) != blst.BLST_P1_COMPRESS_BYTES {
-			return nil, fmt.Errorf("public key must be %d bytes", blst.BLST_P1_COMPRESS_BYTES)
+		pk, err := publicKeyFromBytes(bz)
+		if err != nil {
+			return nil, err
 		}
-		pk := new(blst.P1Affine).Uncompress(bz)
-		if pk == nil {
-			return nil, errors.New("could not unmarshal bytes into public key")
-		}
-		// Rejects the point at infinity and points outside the subgroup.
-		if !pk.KeyValidate() {
-			// Same message as prysm, although it also covers the subgroup check.
-			return nil, errors.New("received an infinite public key")
-		}
-		agg.Add(pk, false)
+		agg.Add(&pk, false)
 	}
 
 	return agg.ToAffine(), nil
+}
+
+// publicKeyFromBytes decompresses and validates a compressed public key, using publicKeyCache
+// for keys that were validated before.
+func publicKeyFromBytes(bz []byte) (blst.P1Affine, error) {
+	if len(bz) != blst.BLST_P1_COMPRESS_BYTES {
+		return blst.P1Affine{}, fmt.Errorf("public key must be %d bytes", blst.BLST_P1_COMPRESS_BYTES)
+	}
+	key := [blst.BLST_P1_COMPRESS_BYTES]byte(bz)
+	if pk, ok := publicKeyCache.Get(key); ok {
+		return pk, nil
+	}
+
+	pk := new(blst.P1Affine).Uncompress(bz)
+	if pk == nil {
+		return blst.P1Affine{}, errors.New("could not unmarshal bytes into public key")
+	}
+	// Rejects the point at infinity and points outside the subgroup.
+	if !pk.KeyValidate() {
+		// Same message as prysm, although it also covers the subgroup check.
+		return blst.P1Affine{}, errors.New("received an infinite public key")
+	}
+
+	publicKeyCache.Add(key, *pk)
+	return *pk, nil
 }
