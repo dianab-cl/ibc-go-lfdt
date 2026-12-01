@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -117,6 +118,26 @@ func TestPublicKeyCache(t *testing.T) {
 	require.ErrorContains(t, err, "public key must be 48 bytes")
 }
 
+func TestPublicKeyCacheConcurrent(t *testing.T) {
+	blsverifier.PurgePublicKeyCache()
+	t.Cleanup(blsverifier.PurgePublicKeyCache)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 20 {
+				valid, err := blsverifier.VerifySignature(aggregatedSignature, message, publicKeys)
+				if err != nil || !valid {
+					t.Errorf("valid = %t, err = %v", valid, err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	require.Equal(t, len(publicKeys), blsverifier.PublicKeyCacheLen())
+}
+
 func TestVerifySignature(t *testing.T) {
 	testCases := []struct {
 		name        string
@@ -197,6 +218,7 @@ func BenchmarkAggregatePublicKeys(b *testing.B) {
 	b.Cleanup(blsverifier.PurgePublicKeyCache)
 
 	b.Run(fmt.Sprintf("repeated %d keys", len(keys)), func(b *testing.B) {
+		b.ReportAllocs()
 		blsverifier.PurgePublicKeyCache()
 		for b.Loop() {
 			if _, err := blsverifier.AggregatePublicKeys(keys); err != nil {
@@ -206,6 +228,7 @@ func BenchmarkAggregatePublicKeys(b *testing.B) {
 	})
 
 	b.Run(fmt.Sprintf("uncached %d keys", len(keys)), func(b *testing.B) {
+		b.ReportAllocs()
 		for range b.N {
 			b.StopTimer()
 			blsverifier.PurgePublicKeyCache()

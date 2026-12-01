@@ -10,8 +10,8 @@ import (
 	blst "github.com/supranational/blst/bindings/go"
 )
 
-// maxCachedPublicKeys bounds publicKeyCache. It holds many sync committees of 512 keys
-// in a few megabytes of memory.
+// maxCachedPublicKeys bounds publicKeyCache. It holds over a hundred sync committees of
+// 512 keys and uses about 22 MB of memory when full.
 const maxCachedPublicKeys = 1 << 16
 
 // dst is the Ethereum consensus proof-of-possession ciphersuite domain separation tag.
@@ -69,8 +69,12 @@ func aggregatePublicKeyPoint(publicKeys [][]byte) (*blst.P1Affine, error) {
 	}
 
 	agg := new(blst.P1Aggregate)
+	// Reused for every key: Add consumes the point synchronously and does not retain the
+	// pointer, so one scratch point avoids a heap allocation per key.
+	var pk blst.P1Affine
 	for _, bz := range publicKeys {
-		pk, err := publicKeyFromBytes(bz)
+		var err error
+		pk, err = publicKeyFromBytes(bz)
 		if err != nil {
 			return nil, err
 		}
